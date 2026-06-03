@@ -59,6 +59,11 @@ TaskQueue::Task TaskQueue::pop()
     return task;
 }
 
+void TaskQueue::notifyOne()
+{
+    notEmpty_.notify_one();
+}
+
 void TaskQueue::notifyAll()
 {
     notEmpty_.notify_all();

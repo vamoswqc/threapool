@@ -22,17 +22,15 @@ enum class PoolMode
     MODE_CACHED,
 };
 
-class Thread
+class WorkerThread
 {
 public:
-    using ThreadFunc = std::function<void(int)>;
+    using Func = std::function<void(int)>;
 
-    Thread(ThreadFunc func)
+    WorkerThread(Func func)
         : func_(func)
         , threadId_(generateId_++)
     {}
-
-    ~Thread() = default;
 
     void start()
     {
@@ -46,32 +44,41 @@ public:
     }
 
 private:
-    ThreadFunc func_;
+    Func func_;
     static int generateId_;
     int threadId_;
 };
 
-int Thread::generateId_ = 0;
+inline int WorkerThread::generateId_ = 0;
 
 class ThreadPool
 {
 public:
     ThreadPool()
         : initThreadSize_(0)
+        , minThreadSize_(0)
         , idleThreadSize_(0)
+        , busyThreadSize_(0)
         , curThreadSize_(0)
         , threadSizeThreshHold_(THREAD_MAX_THRESHHOLD)
         , poolMode_(PoolMode::MODE_FIXED)
         , isPoolRunning_(false)
+        , exitThreadCount_(0)
     {}
 
     ~ThreadPool()
     {
         isPoolRunning_ = false;
 
-        std::unique_lock<std::mutex> lock(taskQueue_.getMutex());
         taskQueue_.notifyAll();
-        exitCond_.wait(lock, [&]()->bool { return threads_.size() == 0; });
+
+        if (managerThread_ && managerThread_->joinable())
+        {
+            managerThread_->join();
+        }
+
+        std::unique_lock<std::mutex> lock(threadsMtx_);
+        exitCond_.wait(lock, [&]()->bool { return workers_.size() == 0; });
     }
 
     void setMode(PoolMode mode)
@@ -98,6 +105,26 @@ public:
         }
     }
 
+    void setMinThreadSize(int minSize)
+    {
+        if (checkRunningState())
+            return;
+        if (poolMode_ == PoolMode::MODE_CACHED)
+        {
+            minThreadSize_ = minSize;
+        }
+    }
+
+    int getBusyNum() const
+    {
+        return busyThreadSize_.load();
+    }
+
+    int getAliveNum() const
+    {
+        return curThreadSize_.load();
+    }
+
     template<typename Func, typename... Args>
     auto submitTask(Func&& func, Args&&... args) -> std::future<decltype(func(args...))>
     {
@@ -118,21 +145,58 @@ public:
 
         taskQueue_.push([task]() { (*task)(); });
 
-        if (poolMode_ == PoolMode::MODE_CACHED
-            && taskQueue_.size() > idleThreadSize_
-            && curThreadSize_ < threadSizeThreshHold_)
-        {
-            std::cout << ">>> create new thread..." << std::endl;
-
-            auto ptr = std::make_unique<Thread>(std::bind(&ThreadPool::threadFunc, this, std::placeholders::_1));
-            int threadId = ptr->getId();
-            threads_.emplace(threadId, std::move(ptr));
-            threads_[threadId]->start();
-            curThreadSize_++;
-            idleThreadSize_++;
-        }
-
         return result;
+    }
+
+    // 管理者线程 (manager)：监控并动态调整工作线程数量
+    void managerFunc()
+    {
+        while (isPoolRunning_)
+        {
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+
+            int queueSize = taskQueue_.size();
+            int curSize = curThreadSize_.load();
+            int idleSize = idleThreadSize_.load();
+            int busySize = busyThreadSize_.load();
+
+            std::cout << "[Manager] check status - tasks:" << queueSize
+                << ", threads:" << curSize << ", idle:" << idleSize
+                << ", busy:" << busySize << std::endl;
+
+            if (poolMode_ == PoolMode::MODE_CACHED)
+            {
+                // 创建新工作线程
+                if (queueSize > idleSize && curSize < threadSizeThreshHold_)
+                {
+                    int addCount = std::min(2, threadSizeThreshHold_ - curSize);
+                    std::cout << "[Manager] creating " << addCount << " new workers" << std::endl;
+
+                    std::unique_lock<std::mutex> threadLock(threadsMtx_);
+                    for (int i = 0; i < addCount; i++)
+                    {
+                        auto ptr = std::make_unique<WorkerThread>(std::bind(&ThreadPool::workerFunc, this, std::placeholders::_1));
+                        int threadId = ptr->getId();
+                        workers_.emplace(threadId, std::move(ptr));
+                        workers_[threadId]->start();
+                        curThreadSize_++;
+                        idleThreadSize_++;
+                    }
+                }
+                // 回收空闲工作线程
+                else if (busySize * 2 < curSize && curSize > minThreadSize_)
+                {
+                    int removeCount = std::min(2, curSize - minThreadSize_);
+                    std::cout << "[Manager] removing " << removeCount << " idle workers" << std::endl;
+
+                    exitThreadCount_.store(removeCount);
+                    for (int i = 0; i < removeCount; i++)
+                    {
+                        taskQueue_.notifyOne();
+                    }
+                }
+            }
+        }
     }
 
     void start(int initThreadSize = std::thread::hardware_concurrency())
@@ -140,30 +204,33 @@ public:
         isPoolRunning_ = true;
 
         initThreadSize_ = initThreadSize;
+        if (minThreadSize_ == 0)
+            minThreadSize_ = initThreadSize;
         curThreadSize_ = initThreadSize;
 
         for (int i = 0; i < initThreadSize_; i++)
         {
-            auto ptr = std::make_unique<Thread>(std::bind(&ThreadPool::threadFunc, this, std::placeholders::_1));
+            auto ptr = std::make_unique<WorkerThread>(std::bind(&ThreadPool::workerFunc, this, std::placeholders::_1));
             int threadId = ptr->getId();
-            threads_.emplace(threadId, std::move(ptr));
+            workers_.emplace(threadId, std::move(ptr));
         }
 
         for (int i = 0; i < initThreadSize_; i++)
         {
-            threads_[i]->start();
+            workers_[i]->start();
             idleThreadSize_++;
         }
+
+        managerThread_ = std::make_unique<std::thread>(std::bind(&ThreadPool::managerFunc, this));
     }
 
     ThreadPool(const ThreadPool&) = delete;
     ThreadPool& operator=(const ThreadPool&) = delete;
 
 private:
-    void threadFunc(int threadid)
+    // 工作线程 (worker)：从任务队列取任务并执行
+    void workerFunc(int threadid)
     {
-        auto lastTime = std::chrono::high_resolution_clock().now();
-
         for (;;)
         {
             TaskQueue::Task task;
@@ -177,29 +244,32 @@ private:
                 {
                     if (!isPoolRunning_)
                     {
-                        threads_.erase(threadid);
+                        std::unique_lock<std::mutex> threadLock(threadsMtx_);
+                        workers_.erase(threadid);
+
                         std::cout << "threadid:" << std::this_thread::get_id() << " exit!"
                             << std::endl;
-                        exitCond_.notify_all();
+                        exitCond_.notify_all();//当队列为空且线程池停止时，通知管理者线程回收资源
                         return;
                     }
 
                     if (poolMode_ == PoolMode::MODE_CACHED)
-                    {
+                    {//队列为空，线程池处于运行状态，工作线程等待一段时间后可能会被管理者线程回收
                         if (std::cv_status::timeout ==
                             taskQueue_.waitForNotEmptyWithTimeout(lock, std::chrono::seconds(1)))
                         {
-                            auto now = std::chrono::high_resolution_clock().now();
-                            auto dur = std::chrono::duration_cast<std::chrono::seconds>(now - lastTime);
-                            if (dur.count() >= THREAD_MAX_IDLE_TIME
-                                && curThreadSize_ > initThreadSize_)
+                            int expectExit = exitThreadCount_.load();
+                            if (expectExit > 0 &&
+                                exitThreadCount_.compare_exchange_weak(expectExit, expectExit - 1))
                             {
-                                threads_.erase(threadid);
+                                std::unique_lock<std::mutex> threadLock(threadsMtx_);
+                                workers_.erase(threadid);
                                 curThreadSize_--;
                                 idleThreadSize_--;
 
-                                std::cout << "threadid:" << std::this_thread::get_id() << " exit!"
+                                std::cout << "threadid:" << std::this_thread::get_id() << " exit! (by manager)"
                                     << std::endl;
+                                exitCond_.notify_all();
                                 return;
                             }
                         }
@@ -211,6 +281,7 @@ private:
                 }
 
                 idleThreadSize_--;
+                busyThreadSize_++;
 
                 std::cout << "tid:" << std::this_thread::get_id()
                     << " get task success..." << std::endl;
@@ -223,8 +294,8 @@ private:
                 task();
             }
 
+            busyThreadSize_--;
             idleThreadSize_++;
-            lastTime = std::chrono::high_resolution_clock().now();
         }
     }
 
@@ -234,12 +305,15 @@ private:
     }
 
 private:
-    std::unordered_map<int, std::unique_ptr<Thread>> threads_;
+    std::unordered_map<int, std::unique_ptr<WorkerThread>> workers_;
+    std::mutex threadsMtx_;
 
     int initThreadSize_;
+    int minThreadSize_;
     int threadSizeThreshHold_;
     std::atomic_int curThreadSize_;
     std::atomic_int idleThreadSize_;
+    std::atomic_int busyThreadSize_;
 
     TaskQueue taskQueue_;
 
@@ -247,6 +321,9 @@ private:
 
     PoolMode poolMode_;
     std::atomic_bool isPoolRunning_;
+    std::atomic_int exitThreadCount_;
+
+    std::unique_ptr<std::thread> managerThread_;
 };
 
 #endif

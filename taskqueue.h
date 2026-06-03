@@ -29,6 +29,7 @@ public:
 
     void push(Task&& task);
     Task pop();
+    void notifyOne();
     void notifyAll();
     std::mutex& getMutex();
 
