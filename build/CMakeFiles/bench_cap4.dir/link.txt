@@ -1,0 +1,1 @@
+/usr/bin/c++ CMakeFiles/bench_cap4.dir/test/bench_cap4.cpp.o -o bench_cap4  libthreadpool.a 
